@@ -1,0 +1,57 @@
+# Build output
+build/
+Build/
+bin/
+lib/
+*.exe
+*.dll
+*.lib
+*.obj
+*.pdb
+*.ilk
+*.sdf
+*.opensdf
+*.suo
+*.tlog
+*.lastbuildstate
+*.recipe
+*.log
+*.user
+*.sln.docstates
+
+# IDE
+.vs/
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# CMake
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+Makefile
+compile_commands.json
+
+# Visual Studio
+*.vcxproj.user
+*.sln.docstates
+
+# Test files
+*.bmp
+*.png
+*.txt
+
+# Temp files
+temp_*
+*.tmp
+*.temp
+
+# Config (contains API key)
+%APPDATA%/screen-ai-assistant/config.txt
+
+# OS files
+.DS_Store
+Thumbs.db
+desktop.ini

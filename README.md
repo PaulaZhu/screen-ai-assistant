@@ -123,4 +123,3 @@ screen-ai-assistant/
     └── secure_storage.cpp     DPAPI 加解密
 ```
 
-详细的实现笔记、踩坑记录见 [`NOTES.md`](NOTES.md)。

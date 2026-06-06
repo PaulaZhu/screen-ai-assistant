@@ -1,5 +1,4 @@
 #include "ai_client.h"
-#include "screen_capture.h"
 
 #include <windows.h>
 #include <winhttp.h>
@@ -9,429 +8,182 @@
 
 #pragma comment(lib, "winhttp.lib")
 
-static void append_escaped_byte(std::string& out, unsigned char b)
+// Base64 编码表
+static const char kBase64Chars[] =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+static std::string base64_encode(const std::vector<unsigned char>& data)
 {
-    char buf[8];
-    snprintf(buf, sizeof(buf), "\\u%04x", b);
-    out += buf;
+    std::string result;
+    result.reserve(((data.size() + 2) / 3) * 4);
+
+    size_t i = 0;
+    while (i + 2 < data.size()) {
+        unsigned char b1 = data[i++];
+        unsigned char b2 = data[i++];
+        unsigned char b3 = data[i++];
+
+        result += kBase64Chars[b1 >> 2];
+        result += kBase64Chars[((b1 & 0x03) << 4) | (b2 >> 4)];
+        result += kBase64Chars[((b2 & 0x0F) << 2) | (b3 >> 6)];
+        result += kBase64Chars[b3 & 0x3F];
+    }
+
+    if (i < data.size()) {
+        unsigned char b1 = data[i++];
+        result += kBase64Chars[b1 >> 2];
+
+        if (i < data.size()) {
+            unsigned char b2 = data[i++];
+            result += kBase64Chars[((b1 & 0x03) << 4) | (b2 >> 4)];
+            result += kBase64Chars[(b2 & 0x0F) << 2];
+            result += '=';
+        } else {
+            result += kBase64Chars[(b1 & 0x03) << 4];
+            result += "==";
+        }
+    }
+
+    return result;
 }
 
 static std::string escape_json_string(const std::string& s)
 {
     std::string result;
-    result.reserve(s.size() * 3);
+    result.reserve(s.size() * 2);
 
-    size_t i = 0;
-    while (i < s.size()) {
-        unsigned char b = static_cast<unsigned char>(s[i]);
+    for (size_t i = 0; i < s.size(); i++) {
+        unsigned char c = static_cast<unsigned char>(s[i]);
 
-        if ((b & 0x80) == 0) {
-            switch (b) {
-                case '"':  result += "\\\""; break;
-                case '\\': result += "\\\\"; break;
-                case '\b': result += "\\b";  break;
-                case '\f': result += "\\f";  break;
-                case '\n': result += "\\n";  break;
-                case '\r': result += "\\r";  break;
-                case '\t': result += "\\t";  break;
-                default:
-                    if (b < 0x20) {
-                        append_escaped_byte(result, b);
-                    } else {
-                        result += static_cast<char>(b);
-                    }
-            }
-            i++;
-            continue;
-        }
-
-        size_t seq_len = 0;
-        if ((b & 0xE0) == 0xC0)       { seq_len = 2; }
-        else if ((b & 0xF0) == 0xE0)   { seq_len = 3; }
-        else if ((b & 0xF8) == 0xF0)   { seq_len = 4; }
-
-        bool is_valid_utf8 = (seq_len >= 2 && i + seq_len <= s.size());
-        if (is_valid_utf8) {
-            for (size_t j = 1; j < seq_len; ++j) {
-                unsigned char cb = static_cast<unsigned char>(s[i + j]);
-                if ((cb & 0xC0) != 0x80) { is_valid_utf8 = false; break; }
-            }
-        }
-
-        if (!is_valid_utf8 || seq_len == 0) {
-            append_escaped_byte(result, b);
-            i++;
-        } else {
-            for (size_t j = 0; j < seq_len; ++j) {
-                result += s[i + j];
-            }
-            i += seq_len;
-        }
-    }
-
-    return result;
-}
-
-static std::string extract_content_from_response(const std::string& json_response)
-{
-    std::string marker = "\"content\"";
-    size_t pos = json_response.find(marker);
-    if (pos == std::string::npos) return "";
-
-    pos = json_response.find(':', pos + marker.size());
-    if (pos == std::string::npos) return "";
-
-    pos = json_response.find('"', pos + 1);
-    if (pos == std::string::npos) return "";
-
-    std::string result;
-    bool escape = false;
-    for (size_t i = pos + 1; i < json_response.size(); ++i) {
-        char c = json_response[i];
-        if (escape) {
-            switch (c) {
-                case '"':  result += '"';  break;
-                case '\\': result += '\\'; break;
-                case 'n':  result += '\n'; break;
-                case 't':  result += '\t'; break;
-                case 'r':  result += '\r'; break;
-                case 'b':  result += '\b'; break;
-                case 'f':  result += '\f'; break;
-                case 'u': {
-                    if (i + 4 < json_response.size()) {
-                        std::string hex = json_response.substr(i + 1, 4);
-                        try {
-                            unsigned int code = std::stoul(hex, nullptr, 16);
-                            if (code < 0x80) {
-                                result += static_cast<char>(code);
-                            } else if (code < 0x800) {
-                                result += static_cast<char>(0xC0 | (code >> 6));
-                                result += static_cast<char>(0x80 | (code & 0x3F));
-                            } else {
-                                result += static_cast<char>(0xE0 | (code >> 12));
-                                result += static_cast<char>(0x80 | ((code >> 6) & 0x3F));
-                                result += static_cast<char>(0x80 | (code & 0x3F));
-                            }
-                            i += 4;
-                        } catch (...) {
-                            result += c;
-                        }
-                    } else {
-                        result += c;
-                    }
-                    break;
+        switch (c) {
+            case '"':  result += "\\\""; break;
+            case '\\': result += "\\\\"; break;
+            case '\b': result += "\\b";  break;
+            case '\f': result += "\\f";  break;
+            case '\n': result += "\\n";  break;
+            case '\r': result += "\\r";  break;
+            case '\t': result += "\\t";  break;
+            default:
+                if (c < 0x20) {
+                    char buf[8];
+                    snprintf(buf, sizeof(buf), "\\u%04x", c);
+                    result += buf;
+                } else {
+                    result += c;
                 }
-                default: result += c; break;
-            }
-            escape = false;
-        } else {
-            if (c == '\\') {
-                escape = true;
-            } else if (c == '"') {
-                break;
-            } else {
-                result += c;
-            }
         }
     }
 
     return result;
 }
 
-static HINTERNET create_http_connection(const std::string& api_base_url,
-                                         std::wstring& out_path,
-                                         AIResponse& response)
+// 从 SSE 数据中提取 "text" 字段
+static bool extract_text_field(const std::string& json_line, std::string& out_text)
 {
-    std::wstring base_url_w(api_base_url.begin(), api_base_url.end());
-    std::wstring host;
-    size_t protocol_end = base_url_w.find(L"//");
-    size_t host_start = (protocol_end == std::wstring::npos) ? 0 : protocol_end + 2;
-    size_t path_start = base_url_w.find(L'/', host_start);
+    // 简单解析：找 "text":"..."
+    size_t text_pos = json_line.find("\"text\"");
+    if (text_pos == std::string::npos) return false;
 
-    if (path_start == std::wstring::npos) {
-        host = base_url_w.substr(host_start);
-        out_path = L"/";
-    } else {
-        host = base_url_w.substr(host_start, path_start - host_start);
-        out_path = base_url_w.substr(path_start);
-        if (out_path.back() != L'/') out_path += L'/';
+    size_t colon_pos = json_line.find(':', text_pos);
+    if (colon_pos == std::string::npos) return false;
+
+    size_t quote_start = json_line.find('"', colon_pos);
+    if (quote_start == std::string::npos) return false;
+
+    quote_start++; // 跳过开始的引号
+
+    out_text.clear();
+    for (size_t i = quote_start; i < json_line.size(); i++) {
+        if (json_line[i] == '\\' && i + 1 < json_line.size()) {
+            char next = json_line[++i];
+            switch (next) {
+                case 'n': out_text += '\n'; break;
+                case 'r': out_text += '\r'; break;
+                case 't': out_text += '\t'; break;
+                case '"': out_text += '"'; break;
+                case '\\': out_text += '\\'; break;
+                default: out_text += next; break;
+            }
+        } else if (json_line[i] == '"') {
+            return true; // 找到结束引号
+        } else {
+            out_text += json_line[i];
+        }
     }
-    out_path += L"chat/completions";
 
-    INTERNET_PORT port = INTERNET_DEFAULT_HTTPS_PORT;
-    if (host.find(L':') != std::wstring::npos) {
-        size_t colon_pos = host.find(L':');
-        std::wstring port_str = host.substr(colon_pos + 1);
-        port = static_cast<INTERNET_PORT>(_wtoi(port_str.c_str()));
-        host = host.substr(0, colon_pos);
-    }
+    return !out_text.empty();
+}
 
+AIResponse ask_vision_stream(const std::vector<unsigned char>& image_data,
+                             const std::string& user_question,
+                             StreamCallback on_delta)
+{
+    AIResponse response;
+    response.success = false;
+
+    // 1. Base64 编码图像
+    std::string image_base64 = base64_encode(image_data);
+
+    // 2. 构建 JSON body
+    std::string escaped_question = escape_json_string(user_question);
+    std::string json_body = "{"
+        "\"image_base64\":\"" + image_base64 + "\","
+        "\"question\":\"" + escaped_question + "\""
+        "}";
+
+    // 3. 建立 HTTP 连接到 localhost:8000
     HINTERNET hSession = WinHttpOpen(
-        L"ScreenAIAssistant/5.0",
-        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+        L"ScreenAIAssistant/3.0",
+        WINHTTP_ACCESS_TYPE_NO_PROXY,
         WINHTTP_NO_PROXY_NAME,
         WINHTTP_NO_PROXY_BYPASS,
         0);
+
     if (!hSession) {
-        response.error = "Failed to initialize HTTP session (check network)";
-        return NULL;
+        response.error = "Failed to initialize HTTP session";
+        return response;
     }
 
-    HINTERNET hConnect = WinHttpConnect(hSession, host.c_str(), port, 0);
+    HINTERNET hConnect = WinHttpConnect(hSession, L"127.0.0.1", 8000, 0);
     if (!hConnect) {
-        response.error = "Failed to connect to API server";
+        response.error = "Failed to connect to local backend (127.0.0.1:8000)";
         WinHttpCloseHandle(hSession);
-        return NULL;
+        return response;
     }
 
-    return hConnect;
-}
-
-static AIResponse do_http_request(HINTERNET hConnect,
-                                   const std::wstring& path,
-                                   const std::string& api_key,
-                                   const std::string& json_body)
-{
-    AIResponse response;
-    response.success = false;
-
+    // 4. 创建 HTTP 请求（注意：本地 HTTP，不是 HTTPS）
     HINTERNET hRequest = WinHttpOpenRequest(
         hConnect,
         L"POST",
-        path.c_str(),
+        L"/api/v1/vision/stream",
         NULL,
         WINHTTP_NO_REFERER,
         WINHTTP_DEFAULT_ACCEPT_TYPES,
-        WINHTTP_FLAG_SECURE);
-
-    if (!hRequest) {
-        response.error = "Failed to create HTTP request";
-        return response;
-    }
-
-    int timeouts[] = {20000, 30000, 60000, 120000};
-    WinHttpSetOption(hRequest, WINHTTP_OPTION_RESOLVE_TIMEOUT, &timeouts[0], sizeof(int));
-    WinHttpSetOption(hRequest, WINHTTP_OPTION_CONNECT_TIMEOUT, &timeouts[1], sizeof(int));
-    WinHttpSetOption(hRequest, WINHTTP_OPTION_SEND_TIMEOUT, &timeouts[2], sizeof(int));
-    WinHttpSetOption(hRequest, WINHTTP_OPTION_RECEIVE_TIMEOUT, &timeouts[3], sizeof(int));
-
-    std::wstring headers = L"Content-Type: application/json; charset=utf-8\r\n"
-                           L"Authorization: Bearer " + std::wstring(api_key.begin(), api_key.end());
-
-    WinHttpAddRequestHeaders(hRequest, headers.c_str(),
-                             static_cast<DWORD>(headers.length()), WINHTTP_ADDREQ_FLAG_ADD);
-
-    BOOL bResults = WinHttpSendRequest(
-        hRequest,
-        WINHTTP_NO_ADDITIONAL_HEADERS,
-        0,
-        (LPVOID)json_body.data(),
-        static_cast<DWORD>(json_body.size()),
-        static_cast<DWORD>(json_body.size()),
-        0);
-
-    if (!bResults) {
-        DWORD err = GetLastError();
-        std::string errMsg = "HTTP send failed (Error " + std::to_string(err) + ")";
-        if (err == 12002) errMsg = "Connection timed out - check your network/proxy for api.deepseek.com";
-        else if (err == 12029) errMsg = "Cannot connect to API server - check base URL";
-        else if (err == 12037) errMsg = "SSL/TLS certificate error - try checking system time";
-        response.error = errMsg;
-        WinHttpCloseHandle(hRequest);
-        return response;
-    }
-
-    bResults = WinHttpReceiveResponse(hRequest, NULL);
-    if (!bResults) {
-        DWORD err = GetLastError();
-        std::string errMsg = "Receive failed (Error " + std::to_string(err) + ")";
-        if (err == 12002) errMsg = "Response timeout - DeepSeek may be slow, please wait and retry";
-        else if (err == 12152) errMsg = "Server closed connection unexpectedly";
-        response.error = errMsg;
-        WinHttpCloseHandle(hRequest);
-        return response;
-    }
-
-    DWORD httpCode = 0;
-    DWORD httpCodeSize = sizeof(httpCode);
-    WinHttpQueryHeaders(hRequest,
-        WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-        WINHTTP_HEADER_NAME_BY_INDEX,
-        &httpCode, &httpCodeSize, WINHTTP_NO_HEADER_INDEX);
-
-    std::string response_data;
-    DWORD bytesAvailable = 0;
-    do {
-        bytesAvailable = 0;
-        if (!WinHttpQueryDataAvailable(hRequest, &bytesAvailable)) break;
-        if (bytesAvailable == 0) break;
-
-        std::vector<char> buffer(bytesAvailable + 1);
-        DWORD bytesDownloaded = 0;
-        if (WinHttpReadData(hRequest, buffer.data(), bytesAvailable, &bytesDownloaded)) {
-            buffer[bytesDownloaded] = '\0';
-            response_data.append(buffer.data(), bytesDownloaded);
-        }
-    } while (bytesAvailable > 0);
-
-    WinHttpCloseHandle(hRequest);
-
-    if (httpCode != 200) {
-        response.error = "HTTP error " + std::to_string(httpCode) + ": " + response_data;
-        return response;
-    }
-
-    std::string content = extract_content_from_response(response_data);
-    if (content.empty()) {
-        response.error = "Failed to parse AI response: " + response_data;
-        return response;
-    }
-
-    response.success = true;
-    response.content = content;
-    return response;
-}
-
-AIResponse ask_openai(const std::string& api_key,
-                      const std::string& api_base_url,
-                      const std::string& model,
-                      const std::string& screen_text,
-                      const std::string& user_question,
-                      const std::vector<ChatMessage>& conversation_history)
-{
-    AIResponse response;
-    response.success = false;
-
-    std::wstring path;
-    HINTERNET hConnect = create_http_connection(api_base_url, path, response);
-    if (!hConnect) return response;
-
-    std::string system_prompt = "You are a helpful learning assistant. "
-                                "The user captured a screenshot of their screen (code, document, webpage, etc) and wants to ask about it. "
-                                "The text below was extracted from the screenshot via OCR (it may have formatting issues or errors). "
-                                "Use this text to understand what's on screen, but answer using BOTH: "
-                                "(1) what you can infer from the text, AND (2) your own knowledge. "
-                                "If it's code, explain how it works. If it's a concept, teach it. "
-                                "If the OCR text is garbled, do your best to interpret. "
-                                "Maintain context from the conversation history when answering follow-up questions. "
-                                "IMPORTANT: Output plain text only. Do NOT use Markdown formatting (no **, *, #, `, ~, >, etc). "
-                                "Do NOT use any emoji or special symbols. Just write normal sentences and paragraphs. "
-                                "Respond in the same language as the user's question.";
-
-    std::string escaped_screen_text = escape_json_string(screen_text);
-    std::string escaped_question = escape_json_string(user_question);
-
-    std::string messages_json;
-    messages_json += "{\"role\":\"system\",\"content\":\"" + escape_json_string(system_prompt) + "\"},";
-
-    for (size_t i = 0; i < conversation_history.size(); i++) {
-        const ChatMessage& msg = conversation_history[i];
-        messages_json += "{\"role\":\"" + msg.role + "\",\"content\":\"" + escape_json_string(msg.content) + "\"},";
-    }
-
-    messages_json += "{\"role\":\"user\",\"content\":\"Screen text:\\n" + escaped_screen_text + "\\n\\nQuestion: " + escaped_question + "\"}";
-
-    std::string json_body = "{"
-        "\"model\":\"" + model + "\","
-        "\"messages\":[" + messages_json + "],"
-        "\"max_tokens\":4096"
-        "}";
-
-    int maxRetries = 2;
-    AIResponse resp;
-    for (int attempt = 0; attempt <= maxRetries; attempt++) {
-        resp = do_http_request(hConnect, path, api_key, json_body);
-        if (resp.success || attempt == maxRetries) break;
-        DWORD errCode = 0;
-        if (resp.error.find("12002") != std::string::npos ||
-            resp.error.find("timeout") != std::string::npos ||
-            resp.error.find("12029") != std::string::npos) {
-            Sleep(2000 * (attempt + 1));
-            continue;
-        }
-        break;
-    }
-
-    WinHttpCloseHandle(hConnect);
-
-    if (!resp.success && !resp.error.empty()) {
-        resp.error += "\n[Debug] URL=" + api_base_url + " Model=" + model
-                     + " Key=" + (api_key.size() > 8 ? api_key.substr(0, 8) + "***" : "(empty)");
-    }
-
-    return resp;
-}
-
-AIResponse ask_openai_stream(const std::string& api_key,
-                             const std::string& api_base_url,
-                             const std::string& model,
-                             const std::string& screen_text,
-                             const std::string& user_question,
-                             StreamCallback on_delta,
-                             const std::vector<ChatMessage>& conversation_history)
-{
-    AIResponse response;
-    response.success = false;
-
-    std::wstring path;
-    HINTERNET hConnect = create_http_connection(api_base_url, path, response);
-    if (!hConnect) return response;
-
-    std::string system_prompt = "You are a concise learning assistant. "
-                                "The user captured a screenshot of their screen (code, document, webpage, etc). "
-                                "Below is text extracted via OCR (may have errors). "
-                                "Answer briefly but thoroughly - aim for 2-5 paragraphs max. "
-                                "Use your own knowledge to supplement what you see in the text. "
-                                "If it's code, explain concisely. If it's a concept, teach clearly. "
-                                "Maintain context from the conversation history when answering follow-up questions. "
-                                "IMPORTANT: Output plain text only. Do NOT use Markdown formatting (no **, *, #, `, ~, >, etc). "
-                                "Do NOT use any emoji or special symbols. Just write normal sentences and paragraphs. "
-                                "Respond in the same language as the user's question.";
-
-    std::string escaped_screen = escape_json_string(screen_text);
-    std::string escaped_q = escape_json_string(user_question);
-    std::string escaped_sys = escape_json_string(system_prompt);
-
-    std::string messages_json;
-    messages_json += "{\"role\":\"system\",\"content\":\"" + escaped_sys + "\"},";
-
-    for (size_t i = 0; i < conversation_history.size(); i++) {
-        const ChatMessage& msg = conversation_history[i];
-        messages_json += "{\"role\":\"" + msg.role + "\",\"content\":\"" + escape_json_string(msg.content) + "\"},";
-    }
-
-    messages_json += "{\"role\":\"user\",\"content\":\"" + escaped_screen + "\\n\\nQuestion: " + escaped_q + "\"}";
-
-    std::string json_body = "{"
-        "\"model\":\"" + model + "\","
-        "\"stream\":true,"
-        "\"messages\":[" + messages_json + "],"
-        "\"max_tokens\":2048"
-        "}";
-
-    HINTERNET hRequest = WinHttpOpenRequest(hConnect, L"POST", path.c_str(),
-        NULL, WINHTTP_DEFAULT_ACCEPT_TYPES,
-        WINHTTP_NO_ADDITIONAL_HEADERS, WINHTTP_FLAG_SECURE);
+        0);  // 不使用 WINHTTP_FLAG_SECURE，因为是 HTTP
 
     if (!hRequest) {
         response.error = "Failed to create HTTP request";
         WinHttpCloseHandle(hConnect);
+        WinHttpCloseHandle(hSession);
         return response;
     }
 
-    int timeouts[] = {20000, 30000, 60000, 120000};
+    // 5. 设置超时
+    int timeouts[] = {10000, 15000, 30000, 60000};  // Recv 超时设长一点，因为 AI 推理需要时间
     WinHttpSetOption(hRequest, WINHTTP_OPTION_RESOLVE_TIMEOUT, &timeouts[0], sizeof(int));
     WinHttpSetOption(hRequest, WINHTTP_OPTION_CONNECT_TIMEOUT, &timeouts[1], sizeof(int));
     WinHttpSetOption(hRequest, WINHTTP_OPTION_SEND_TIMEOUT, &timeouts[2], sizeof(int));
     WinHttpSetOption(hRequest, WINHTTP_OPTION_RECEIVE_TIMEOUT, &timeouts[3], sizeof(int));
 
-    std::wstring headers = L"Content-Type: application/json; charset=utf-8\r\n"
-                           L"Authorization: Bearer " + std::wstring(api_key.begin(), api_key.end());
+    // 6. 设置请求头
+    std::wstring headers = L"Content-Type: application/json; charset=utf-8\r\n";
+    WinHttpAddRequestHeaders(hRequest, headers.c_str(),
+                            static_cast<DWORD>(headers.length()),
+                            WINHTTP_ADDREQ_FLAG_ADD);
 
-    BOOL bResults = WinHttpAddRequestHeaders(hRequest, headers.c_str(),
-                             static_cast<DWORD>(headers.length()), WINHTTP_ADDREQ_FLAG_ADD);
-
-    bResults = WinHttpSendRequest(hRequest,
+    // 7. 发送请求
+    BOOL bResults = WinHttpSendRequest(
+        hRequest,
         WINHTTP_NO_ADDITIONAL_HEADERS,
         0,
         (LPVOID)json_body.data(),
@@ -444,18 +196,22 @@ AIResponse ask_openai_stream(const std::string& api_key,
         response.error = "HTTP send failed (Error " + std::to_string(err) + ")";
         WinHttpCloseHandle(hRequest);
         WinHttpCloseHandle(hConnect);
+        WinHttpCloseHandle(hSession);
         return response;
     }
 
+    // 8. 接收响应
     bResults = WinHttpReceiveResponse(hRequest, NULL);
     if (!bResults) {
         DWORD err = GetLastError();
         response.error = "Receive failed (Error " + std::to_string(err) + ")";
         WinHttpCloseHandle(hRequest);
         WinHttpCloseHandle(hConnect);
+        WinHttpCloseHandle(hSession);
         return response;
     }
 
+    // 9. 检查 HTTP 状态码
     DWORD httpCode = 0;
     DWORD httpCodeSize = sizeof(httpCode);
     WinHttpQueryHeaders(hRequest,
@@ -463,18 +219,18 @@ AIResponse ask_openai_stream(const std::string& api_key,
         NULL, &httpCode, &httpCodeSize, NULL);
 
     if (httpCode != 200) {
-        DWORD errorSize = 0;
-        WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_CONTENT_LENGTH, NULL, &errorSize, NULL, NULL);
-        std::string errBody(errorSize > 0 ? errorSize : 4096, '\0');
+        std::string errBody(4096, '\0');
         DWORD bytesRead = 0;
         WinHttpReadData(hRequest, &errBody[0], (DWORD)errBody.size() - 1, &bytesRead);
         errBody.resize(bytesRead);
         response.error = "HTTP error " + std::to_string(httpCode) + ": " + errBody;
         WinHttpCloseHandle(hRequest);
         WinHttpCloseHandle(hConnect);
+        WinHttpCloseHandle(hSession);
         return response;
     }
 
+    // 10. 读取 SSE 流
     std::string full_content;
     std::string buffer(8192, '\0');
     std::string leftover;
@@ -487,115 +243,52 @@ AIResponse ask_openai_stream(const std::string& api_key,
 
         size_t pos = 0;
         while (pos < chunk.size()) {
+            // 查找 "data:" 行
             size_t data_start = chunk.find("data:", pos);
             if (data_start == std::string::npos) {
                 leftover = chunk.substr(pos);
                 break;
             }
 
-            data_start += 5;
+            data_start += 5; // 跳过 "data:"
             while (data_start < chunk.size() && (chunk[data_start] == ' ' || chunk[data_start] == '\t'))
                 data_start++;
 
+            // 查找行尾
             size_t line_end = chunk.find("\n", data_start);
             if (line_end == std::string::npos) {
-                leftover = chunk.substr(data_start);
+                leftover = chunk.substr(data_start - 5); // 保留 "data:" 开始
                 break;
             }
-            if (line_end > data_start && chunk[line_end-1] == '\r') line_end--;
+
+            if (line_end > data_start && chunk[line_end - 1] == '\r')
+                line_end--;
 
             std::string line = chunk.substr(data_start, line_end - data_start);
             pos = line_end + 1;
             if (pos < chunk.size() && chunk[pos] == '\r') pos++;
             if (pos < chunk.size() && chunk[pos] == '\n') pos++;
 
+            // 跳过 [DONE] 标记
             if (line == "[DONE]") continue;
             if (line.empty()) continue;
 
-            try {
-                size_t content_pos = line.find("\"content\":\"");
-                if (content_pos != std::string::npos) {
-                    content_pos += 11;
-                    std::string delta;
-                    for (size_t i = content_pos; i < line.size(); i++) {
-                        if (line[i] == '\\' && i+1 < line.size()) {
-                            char c = line[++i];
-                            switch(c) {
-                                case 'n': delta += '\n'; break;
-                                case 'r': delta += '\r'; break;
-                                case 't': delta += '\t'; break;
-                                case '"': delta += '"'; break;
-                                case '\\': delta += '\\'; break;
-                                case 'u': {
-                                    if (i + 4 < line.size()) {
-                                        std::string hex = line.substr(i + 1, 4);
-                                        try {
-                                            unsigned int code = std::stoul(hex, nullptr, 16);
-                                            if (code < 0x80) {
-                                                delta += static_cast<char>(code);
-                                            } else if (code < 0x800) {
-                                                delta += static_cast<char>(0xC0 | (code >> 6));
-                                                delta += static_cast<char>(0x80 | (code & 0x3F));
-                                            } else {
-                                                delta += static_cast<char>(0xE0 | (code >> 12));
-                                                delta += static_cast<char>(0x80 | ((code >> 6) & 0x3F));
-                                                delta += static_cast<char>(0x80 | (code & 0x3F));
-                                            }
-                                            i += 4;
-                                        } catch (...) {
-                                            delta += c;
-                                        }
-                                    } else {
-                                        delta += c;
-                                    }
-                                    break;
-                                }
-                                default: delta += c; break;
-                            }
-                        } else if (line[i] == '"') {
-                            break;
-                        } else {
-                            delta += line[i];
-                        }
-                    }
-                    full_content += delta;
-                    if (on_delta) on_delta(delta);
-                }
-            } catch (const std::exception& e) {
-                response.error = "Stream parse error: " + std::string(e.what());
-            } catch (...) {
-                response.error = "Unknown stream parse error";
+            // 提取 "text" 字段
+            std::string text;
+            if (extract_text_field(line, text)) {
+                full_content += text;
+                if (on_delta) on_delta(text);
             }
         }
     }
 
-    if (!leftover.empty() && !response.error.empty() == false) {
-        try {
-            size_t content_pos = leftover.find("\"content\":\"");
-            if (content_pos != std::string::npos) {
-                content_pos += 11;
-                std::string delta;
-                for (size_t i = content_pos; i < leftover.size(); i++) {
-                    if (leftover[i] == '\\' && i+1 < leftover.size()) {
-                        char c = leftover[++i];
-                        switch(c) {
-                            case 'n': delta += '\n'; break;
-                            case 'r': delta += '\r'; break;
-                            case 't': delta += '\t'; break;
-                            case '"': delta += '"'; break;
-                            case '\\': delta += '\\'; break;
-                            default: delta += c; break;
-                        }
-                    } else if (leftover[i] == '"') {
-                        break;
-                    } else {
-                        delta += leftover[i];
-                    }
-                }
-                full_content += delta;
-                if (on_delta) on_delta(delta);
-            }
-        } catch (...) {}
+    // 处理剩余数据
+    if (!leftover.empty()) {
+        std::string text;
+        if (extract_text_field(leftover, text)) {
+            full_content += text;
+            if (on_delta) on_delta(text);
+        }
     }
 
     response.success = !full_content.empty();
@@ -603,5 +296,7 @@ AIResponse ask_openai_stream(const std::string& api_key,
 
     WinHttpCloseHandle(hRequest);
     WinHttpCloseHandle(hConnect);
+    WinHttpCloseHandle(hSession);
+
     return response;
 }

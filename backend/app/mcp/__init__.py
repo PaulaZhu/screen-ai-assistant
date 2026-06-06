@@ -1,0 +1,1 @@
+# CodeMate MCP Server package.

@@ -1,6 +1,7 @@
 #include "screen_capture.h"
-#include "ocr.h"
 #include "ai_client.h"
+#include "app_constants.h"
+#include "secure_storage.h"
 
 #include <windows.h>
 #include <windowsx.h>
@@ -14,20 +15,27 @@
 #include <vector>
 #include <fstream>
 #include <regex>
+#include <queue>
+#include <mutex>
+
+#include <d2d1.h>
+#include <dwrite.h>
 
 #pragma comment(lib, "comctl32.lib")
 #pragma comment(lib, "dwmapi.lib")
 #pragma comment(lib, "shell32.lib")
+#pragma comment(lib, "d2d1.lib")
+#pragma comment(lib, "dwrite.lib")
+#pragma comment(lib, "crypt32.lib")
 
 #define HOTKEY_ID        1
 #define ID_INPUT_EDIT    1003
 #define ID_SEND_BTN      1001
 #define ID_CHAT_RICHEDIT 1004
 #define ID_ICON_CHILD    1005
+#define WM_STREAM_DELTA  (WM_USER + 3)
 
-static std::string g_api_key;
-static std::string g_api_base_url = "https://api.deepseek.com/v1";
-static std::string g_model = "deepseek-chat";
+static bool g_auto_start = false;
 
 enum AppState { STATE_IDLE, STATE_ACTIVE };
 static AppState g_state = STATE_IDLE;
@@ -49,11 +57,13 @@ static POINT g_dragOffset = {};
 
 static ScreenRect g_captureRect = {};
 static std::vector<unsigned char> g_current_image_data;
-static std::string g_current_ocr_text;
 static bool g_is_asking = false;
-std::string g_last_screenshot_path;
-static std::vector<ChatMessage> g_conversation_history;
-static const int MAX_HISTORY_ROUNDS = 10;
+
+// Streaming delta delivery: background thread pushes deltas into this queue
+// and posts WM_STREAM_DELTA; the UI thread pops one per message and appends
+// to the RichEdit. This naturally interleaves paint messages between deltas.
+static std::queue<std::string> g_delta_queue;
+static std::mutex g_delta_mutex;
 
 static void do_capture();
 static void exit_active_state();
@@ -65,19 +75,32 @@ static std::string get_config_path()
     return std::string(path) + "\\screen-ai-assistant\\config.txt";
 }
 
+// Try to parse a `key=value` line. Returns true and writes the (raw) value
+// to `out` if the line matches. The previous version of this function used
+// hand-rolled `substr` checks with off-by-one lengths that silently dropped
+// `api_base_url=` and `model=` entries on load.
+static bool kv_match(const std::string& line, const char* key, std::string& out)
+{
+    size_t klen = strlen(key);
+    if (line.size() <= klen) return false;
+    if (line.compare(0, klen, key) != 0) return false;
+    if (line[klen] != '=') return false;
+    out = line.substr(klen + 1);
+    return true;
+}
+
 static void load_config()
 {
     std::ifstream f(get_config_path());
     if (!f.is_open()) return;
-    std::string line;
+    std::string line, val;
     while (std::getline(f, line)) {
-        if (line.size() > 7 && line.substr(0, 8) == "api_key=") g_api_key = line.substr(8);
-        else if (line.size() > 11 && line.substr(0, 12) == "api_base_url=") g_api_base_url = line.substr(12);
-        else if (line.size() > 6 && line.substr(0, 7) == "model=") g_model = line.substr(7);
-        else if (line.size() > 7 && line.substr(0, 8) == "chat_x=") g_chatX = atoi(line.substr(8).c_str());
-        else if (line.size() > 7 && line.substr(0, 8) == "chat_y=") g_chatY = atoi(line.substr(8).c_str());
-        else if (line.size() > 6 && line.substr(0, 7) == "icon_x=") g_iconX = atoi(line.substr(7).c_str());
-        else if (line.size() > 6 && line.substr(0, 7) == "icon_y=") g_iconY = atoi(line.substr(7).c_str());
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if      (kv_match(line, "auto_start",   val)) g_auto_start = (val == "1" || val == "true");
+        else if (kv_match(line, "icon_x",       val)) g_iconX = atoi(val.c_str());
+        else if (kv_match(line, "icon_y",       val)) g_iconY = atoi(val.c_str());
+        else if (kv_match(line, "chat_x",       val)) g_chatX = atoi(val.c_str());
+        else if (kv_match(line, "chat_y",       val)) g_chatY = atoi(val.c_str());
     }
 }
 
@@ -88,13 +111,45 @@ static void save_config()
     if (lastSlash != std::string::npos)
         CreateDirectoryA(cfgPath.substr(0, lastSlash).c_str(), NULL);
     std::ofstream f(cfgPath);
-    if (f.is_open()) {
-        f << "api_key=" << g_api_key << "\n";
-        f << "api_base_url=" << g_api_base_url << "\n";
-        f << "model=" << g_model << "\n";
-        f << "icon_x=" << g_iconX << "\n";
-        f << "icon_y=" << g_iconY << "\n";
+    if (!f.is_open()) return;
+
+    f << "auto_start="   << (g_auto_start ? "1" : "0") << "\n";
+    f << "icon_x="       << g_iconX << "\n";
+    f << "icon_y="       << g_iconY << "\n";
+}
+
+// Pick the first available UI font from our preferred list. Cached after
+// first call. Falls back to the primary name if all probes miss, on the
+// theory that Windows's own font linking will then degrade more gracefully
+// than whatever the system default happens to be.
+static const wchar_t* pick_ui_font()
+{
+    static const wchar_t* picked = nullptr;
+    if (picked) return picked;
+
+    const wchar_t* candidates[] = {
+        app::kUIFontPrimary,
+        app::kUIFontFallback1,
+        app::kUIFontFallback2,
+    };
+
+    HDC hdc = GetDC(NULL);
+    for (const wchar_t* name : candidates) {
+        LOGFONTW lf = {};
+        lf.lfCharSet = DEFAULT_CHARSET;
+        lstrcpynW(lf.lfFaceName, name, LF_FACESIZE);
+        bool found = false;
+        EnumFontFamiliesExW(hdc, &lf,
+            [](const LOGFONTW*, const TEXTMETRICW*, DWORD, LPARAM lParam) -> int {
+                *reinterpret_cast<bool*>(lParam) = true;
+                return 0;  // stop after first match
+            },
+            reinterpret_cast<LPARAM>(&found), 0);
+        if (found) { picked = name; break; }
     }
+    ReleaseDC(NULL, hdc);
+    if (!picked) picked = app::kUIFontPrimary;
+    return picked;
 }
 
 static std::wstring g_streaming_text;
@@ -155,8 +210,8 @@ static void append_chat_text(const std::wstring& text, bool is_user)
     cf.cbSize = sizeof(cf);
     cf.dwMask = CFM_COLOR | CFM_FACE | CFM_SIZE | CFM_BOLD;
     cf.crTextColor = is_user ? RGB(25, 103, 210) : RGB(55, 55, 55);
-    cf.wWeight = is_user ? FW_BOLD : FW_NORMAL;
-    lstrcpyW(cf.szFaceName, L"Segoe UI");
+    cf.dwEffects = is_user ? CFE_BOLD : 0;
+    lstrcpyW(cf.szFaceName, pick_ui_font());
     cf.yHeight = 190;
     SendMessageW(g_hwndOutput, EM_SETCHARFORMAT, SCF_SELECTION, (LPARAM)&cf);
     SendMessageW(g_hwndOutput, EM_REPLACESEL, FALSE, (LPARAM)(is_user ? L"\nYou: " : L"\nBot: "));
@@ -166,45 +221,35 @@ static void append_chat_text(const std::wstring& text, bool is_user)
 
     CHARFORMAT2W cf2 = {};
     cf2.cbSize = sizeof(cf2);
-    cf2.dwMask = CFM_COLOR | CFM_FACE | CFM_SIZE;
+    cf2.dwMask = CFM_COLOR | CFM_FACE | CFM_SIZE | CFM_BOLD;
     cf2.crTextColor = is_user ? RGB(25, 103, 210) : RGB(55, 55, 55);
-    lstrcpyW(cf2.szFaceName, L"Segoe UI");
+    cf2.dwEffects = 0;
+    lstrcpyW(cf2.szFaceName, pick_ui_font());
     cf2.yHeight = 190;
     SendMessageW(g_hwndOutput, EM_SETCHARFORMAT, SCF_SELECTION, (LPARAM)&cf2);
     SendMessageW(g_hwndOutput, EM_REPLACESEL, FALSE, (LPARAM)cleaned.c_str());
     SendMessageW(g_hwndOutput, EM_SCROLLCARET, 0, 0);
 }
 
+// Called from the HTTP background thread. Instead of touching the RichEdit
+// control directly (which would batch all SendMessage calls before any WM_PAINT
+// can run), we push the delta into a queue and post a light message to the main
+// window. The UI thread then pops one delta per WM_STREAM_DELTA and appends it
+// — which naturally interleaves paint messages between deltas and gives the
+// user genuine token-by-token streaming.
 static void on_stream_delta(const std::string& delta)
 {
-    if (!g_hwndOutput || !g_streaming) return;
-
-    int needed = MultiByteToWideChar(CP_UTF8, 0, delta.c_str(), -1, NULL, 0);
-    std::wstring wdelta(needed - 1, 0);
-    MultiByteToWideChar(CP_UTF8, 0, delta.c_str(), -1, &wdelta[0], needed);
-
-    wdelta = clean_output(wdelta);
-
-    g_streaming_text += wdelta;
-
-    int totalLen = GetWindowTextLengthW(g_hwndOutput);
-    SendMessageW(g_hwndOutput, EM_SETSEL, totalLen, totalLen);
-
-    CHARFORMAT2W cf = {};
-    cf.cbSize = sizeof(cf);
-    cf.dwMask = CFM_COLOR | CFM_FACE | CFM_SIZE;
-    cf.crTextColor = RGB(55, 55, 55);
-    lstrcpyW(cf.szFaceName, L"Segoe UI");
-    cf.yHeight = 190;
-    SendMessageW(g_hwndOutput, EM_SETCHARFORMAT, SCF_SELECTION, (LPARAM)&cf);
-
-    SendMessageW(g_hwndOutput, EM_REPLACESEL, FALSE, (LPARAM)wdelta.c_str());
-    SendMessageW(g_hwndOutput, EM_SCROLLCARET, 0, 0);
+    if (!g_streaming) return;
+    {
+        std::lock_guard<std::mutex> lock(g_delta_mutex);
+        g_delta_queue.push(delta);
+    }
+    PostMessageW(g_hwndMain, WM_STREAM_DELTA, 0, 0);
 }
 
 static void submit_question()
 {
-    if (!g_hwndInput || g_is_asking || g_current_ocr_text.empty()) return;
+    if (!g_hwndInput || g_is_asking || g_current_image_data.empty()) return;
     wchar_t buf[4096] = {};
     GetWindowTextW(g_hwndInput, buf, 4096);
     std::wstring q(buf);
@@ -217,26 +262,19 @@ static void submit_question()
     q_utf8.resize(needed - 1);
     WideCharToMultiByte(CP_UTF8, 0, q.c_str(), -1, &q_utf8[0], needed, NULL, NULL);
 
-    std::string ocr_text = g_current_ocr_text;
-    std::string api_key = g_api_key;
-    std::string api_url = g_api_base_url;
-    std::string model = g_model;
-
-    ChatMessage user_msg;
-    user_msg.role = "user";
-    user_msg.content = "Screen text:\n" + ocr_text + "\n\nQuestion: " + q_utf8;
-    g_conversation_history.push_back(user_msg);
+    std::vector<unsigned char> image_copy = g_current_image_data;
 
     g_is_asking = true;
     g_streaming = true;
     g_streaming_text.clear();
     append_chat_text(L"", false);
 
-    std::vector<ChatMessage> history_copy = g_conversation_history;
-
-    std::thread([q_utf8, ocr_text, api_key, api_url, model, history_copy]() {
-        AIResponse resp = ask_openai_stream(api_key, api_url, model, ocr_text, q_utf8, on_stream_delta, history_copy);
-        g_streaming = false;
+    std::thread([q_utf8, image_copy]() {
+        AIResponse resp = ask_vision_stream(image_copy, q_utf8, on_stream_delta);
+        // NOTE: Do NOT set g_streaming = false here — that would race with
+        // WM_STREAM_DELTA messages still pending in the UI message queue.
+        // g_streaming is cleared in the WM_USER+1 handler on the UI thread,
+        // which runs AFTER all queued WM_STREAM_DELTA messages.
 
         if (resp.success) {
             PostMessageW(g_hwndMain, WM_USER + 1,
@@ -248,62 +286,88 @@ static void submit_question()
     }).detach();
 }
 
-static void draw_robot(HDC hdc, int cx, int cy, int size)
+// Direct2D + DirectWrite emoji rendering.
+//
+// GDI's TextOut/DrawText renders monochrome glyphs only; modern color emoji
+// fonts (Segoe UI Emoji uses the COLR/CPAL tables) need D2D's
+// D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT to render with color. We cache
+// the factories in process statics and create a fresh DC render target per
+// paint (DC render targets are designed to be retargeted via BindDC).
+static ID2D1Factory*   g_d2dFactory    = nullptr;
+static IDWriteFactory* g_dwriteFactory = nullptr;
+
+static bool ensure_d2d_initialized()
 {
-    int s = max(size / 20, 2);
-    int headR = 4 * s;
-    int bodyW = 6 * s;
-    int bodyH = 5 * s;
+    if (g_d2dFactory && g_dwriteFactory) return true;
+    if (!g_d2dFactory) {
+        HRESULT hr = D2D1CreateFactory(
+            D2D1_FACTORY_TYPE_SINGLE_THREADED,
+            __uuidof(ID2D1Factory),
+            nullptr,
+            reinterpret_cast<void**>(&g_d2dFactory));
+        if (FAILED(hr)) return false;
+    }
+    if (!g_dwriteFactory) {
+        HRESULT hr = DWriteCreateFactory(
+            DWRITE_FACTORY_TYPE_SHARED,
+            __uuidof(IDWriteFactory),
+            reinterpret_cast<IUnknown**>(&g_dwriteFactory));
+        if (FAILED(hr)) return false;
+    }
+    return true;
+}
 
-    HPEN darkPen = CreatePen(PS_SOLID, max(1, s / 3), RGB(70, 90, 140));
-    HPEN lightPen = CreatePen(PS_SOLID, max(1, s / 3), RGB(150, 180, 230));
-    HBRUSH bodyBrush = CreateSolidBrush(RGB(200, 220, 250));
-    HBRUSH eyeBrush = CreateSolidBrush(RGB(70, 90, 140));
-    HBRUSH cheekBrush = CreateSolidBrush(RGB(255, 160, 160));
-    HBRUSH antBrush = CreateSolidBrush(RGB(100, 200, 255));
+static void draw_emoji_centered(HDC hdc, int x, int y, int w, int h,
+                                const wchar_t* emoji, float font_size_px)
+{
+    if (!ensure_d2d_initialized()) return;
 
-    HPEN oldPen = (HPEN)SelectObject(hdc, darkPen);
-    HBRUSH oldBr = (HBRUSH)SelectObject(hdc, bodyBrush);
+    IDWriteTextFormat* fmt = nullptr;
+    HRESULT hr = g_dwriteFactory->CreateTextFormat(
+        app::kEmojiFont, nullptr,
+        DWRITE_FONT_WEIGHT_NORMAL,
+        DWRITE_FONT_STYLE_NORMAL,
+        DWRITE_FONT_STRETCH_NORMAL,
+        font_size_px, L"en-us",
+        &fmt);
+    if (FAILED(hr) || !fmt) return;
+    fmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+    fmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
-    Ellipse(hdc, cx - headR, cy - headR * 2 - bodyH, cx + headR, cy - bodyH);
-    RoundRect(hdc, cx - bodyW / 2, cy - bodyH, cx + bodyW / 2, cy + 2 * s, 3 * s, 3 * s);
+    // DC render targets must use B8G8R8A8_UNORM. ALPHA_MODE_IGNORE matches
+    // the way our paint code uses a normal GDI HDC without per-pixel alpha
+    // tracking — D2D will composite color glyphs onto whatever pixels are
+    // already in the DC (e.g. the bubble background drawn first).
+    D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties(
+        D2D1_RENDER_TARGET_TYPE_DEFAULT,
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE),
+        0, 0,
+        D2D1_RENDER_TARGET_USAGE_NONE,
+        D2D1_FEATURE_LEVEL_DEFAULT);
 
-    SelectObject(hdc, antBrush);
-    POINT line[3];
-    int antX = cx - s, antTop = cy - headR * 2 - bodyH - 3 * s;
-    line[0] = {antX, antTop}; line[1] = {cx - s/2, antTop - 2*s}; line[2] = {cx, antTop};
-    Polyline(hdc, line, 3);
-    line[0].x = cx + s; line[1].x = cx + s/2; Polyline(hdc, line, 3);
+    ID2D1DCRenderTarget* rt = nullptr;
+    hr = g_d2dFactory->CreateDCRenderTarget(&props, &rt);
+    if (FAILED(hr) || !rt) { fmt->Release(); return; }
 
-    SelectObject(hdc, eyeBrush);
-    int eyeY = cy - headR * 2 - bodyH + headR / 3;
-    Ellipse(hdc, cx - headR/2 - s, eyeY - s/2, cx - headR/2 + s, eyeY + s/2);
-    Ellipse(hdc, cx + headR/2 - s, eyeY - s/2, cx + headR/2 + s, eyeY + s/2);
+    RECT bind = {x, y, x + w, y + h};
+    hr = rt->BindDC(hdc, &bind);
+    if (FAILED(hr)) { rt->Release(); fmt->Release(); return; }
 
-    SelectObject(hdc, lightPen);
-    POINT unused;
-    MoveToEx(hdc, cx - headR/2 - s/3, eyeY - s/3, &unused);
-    LineTo(hdc, cx - headR/2 + s/3, eyeY - s/3);
-    MoveToEx(hdc, cx + headR/2 - s/3, eyeY - s/3, &unused);
-    LineTo(hdc, cx + headR/2 + s/3, eyeY - s/3);
-
-    SelectObject(hdc, cheekBrush);
-    int cheekY = eyeY + s;
-    Ellipse(hdc, cx - headR/2 + s, cheekY - s/3, cx - headR/2 + s*5/3, cheekY + s/3);
-    Ellipse(hdc, cx + headR/2 - s*5/3, cheekY - s/3, cx + headR/2 - s/3, cheekY + s/3);
-
-    SelectObject(hdc, darkPen);
-    Arc(hdc, cx - s, cy - headR/3, cx + s, cy + headR/3, cx - s, cy, cx + s, cy);
-
-    SelectObject(hdc, lightPen);
-    MoveToEx(hdc, cx - bodyW/3, cy - bodyH + 2*s, &unused);
-    LineTo(hdc, cx - bodyW/3, cy + s);
-    MoveToEx(hdc, cx + bodyW/3, cy - bodyH + 2*s, &unused);
-    LineTo(hdc, cx + bodyW/3, cy + s);
-
-    SelectObject(hdc, oldPen); SelectObject(hdc, oldBr);
-    DeleteObject(darkPen); DeleteObject(lightPen); DeleteObject(bodyBrush);
-    DeleteObject(eyeBrush); DeleteObject(cheekBrush); DeleteObject(antBrush);
+    rt->BeginDraw();
+    ID2D1SolidColorBrush* brush = nullptr;
+    rt->CreateSolidColorBrush(D2D1::ColorF(D2D1::ColorF::Black), &brush);
+    if (brush) {
+        D2D1_RECT_F box = D2D1::RectF(0.0f, 0.0f,
+                                       static_cast<float>(w),
+                                       static_cast<float>(h));
+        rt->DrawText(emoji, static_cast<UINT32>(wcslen(emoji)),
+                     fmt, box, brush,
+                     D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+        brush->Release();
+    }
+    rt->EndDraw();
+    rt->Release();
+    fmt->Release();
 }
 
 static LRESULT CALLBACK ChatIconProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam)
@@ -314,8 +378,9 @@ static LRESULT CALLBACK ChatIconProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM
             HDC hdc = BeginPaint(hWnd, &ps);
             RECT rc;
             GetClientRect(hWnd, &rc);
-            int cx = rc.right / 2, cy = rc.bottom / 2;
-            draw_robot(hdc, cx, cy, min(rc.right, rc.bottom));
+            int side = min(rc.right, rc.bottom);
+            draw_emoji_centered(hdc, 0, 0, rc.right, rc.bottom,
+                                app::kRobotEmoji, side * 0.75f);
             EndPaint(hWnd, &ps);
             return 0;
         }
@@ -346,9 +411,9 @@ static LRESULT CALLBACK ChatIconProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM
 
         case WM_RBUTTONUP: {
             HMENU menu = CreatePopupMenu();
-            AppendMenuA(menu, MF_STRING, 2001, "New Capture (Ctrl+Shift+Z)");
-            AppendMenuA(menu, MF_SEPARATOR, 0, NULL);
-            AppendMenuA(menu, MF_STRING, 2002, "Close Chat");
+            AppendMenuW(menu, MF_STRING, 2001, L"重新截图 (Ctrl+Shift+Z)");
+            AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
+            AppendMenuW(menu, MF_STRING, 2002, L"关闭对话");
             POINT cpt; GetCursorPos(&cpt);
             int cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, cpt.x, cpt.y, 0, hWnd, NULL);
             DestroyMenu(menu);
@@ -514,9 +579,9 @@ static void enter_active_state()
         chatY = workArea.bottom - winH - 5;
     if (chatY < workArea.top + 5) chatY = workArea.top + 5;
 
-    g_hwndChat = CreateWindowExA(
+    g_hwndChat = CreateWindowExW(
         WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
-        "SAIChatWin", "AI Assistant",
+        L"SAIChatWin", L"AI 屏幕助手",
         WS_POPUP | WS_VISIBLE | WS_THICKFRAME | WS_CLIPCHILDREN | WS_SYSMENU,
         chatX, chatY, winW, winH,
         NULL, NULL, hInst, NULL);
@@ -538,7 +603,7 @@ static void enter_active_state()
     CHARFORMAT2W cf = {};
     cf.cbSize = sizeof(cf);
     cf.dwMask = CFM_FACE | CFM_SIZE;
-    lstrcpyW(cf.szFaceName, L"Segoe UI");
+    lstrcpyW(cf.szFaceName, pick_ui_font());
     cf.yHeight = 190;
     cf.crTextColor = RGB(55, 55, 55);
     SendMessageW(g_hwndOutput, EM_SETCHARFORMAT, SCF_ALL, (LPARAM)&cf);
@@ -556,17 +621,17 @@ static void enter_active_state()
             return CallWindowProc(g_oldInputProc, hEdit, uMsg, wParam, lParam);
         });
 
-    HWND sendBtn = CreateWindowExA(0, "BUTTON", "Send",
+    HWND sendBtn = CreateWindowExW(0, L"BUTTON", L"发送",
         WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON,
         clientW - 58, clientH - inputH - margin + 2, 52, inputH - 4, g_hwndChat, (HMENU)ID_SEND_BTN, hInst, NULL);
 
     HFONT uiFont = CreateFontW(-14, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
         DEFAULT_CHARSET, OUT_OUTLINE_PRECIS, CLIP_DEFAULT_PRECIS,
-        ANTIALIASED_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+        ANTIALIASED_QUALITY, DEFAULT_PITCH, pick_ui_font());
     SendMessageW(g_hwndInput, WM_SETFONT, (WPARAM)uiFont, TRUE);
     SendMessageW(sendBtn, WM_SETFONT, (WPARAM)uiFont, TRUE);
 
-    SetWindowTextW(g_hwndOutput, L"Hi! I can see your screenshot. Ask me anything about it!");
+    SetWindowTextW(g_hwndOutput, L"你好！我已经看到你截屏的内容了，问我什么都可以。");
     SetFocus(g_hwndInput);
 }
 
@@ -583,8 +648,6 @@ static void exit_active_state()
     }
     if (g_hwndIcon) ShowWindow(g_hwndIcon, SW_SHOW);
     g_current_image_data.clear();
-    g_current_ocr_text.clear();
-    g_conversation_history.clear();
 }
 
 static void do_capture()
@@ -599,12 +662,7 @@ static void do_capture()
 
     if (!g_current_image_data.empty()) {
         enter_active_state();
-
-        auto ocr_thread = []() {
-            g_current_ocr_text = perform_ocr_from_memory(g_current_image_data);
-            PostMessageW(g_hwndMain, WM_USER + 2, g_current_ocr_text.empty() ? 0 : 1, 0);
-        };
-        std::thread(ocr_thread).detach();
+        PostMessageW(g_hwndMain, WM_USER + 2, 1, 0);
     }
 }
 
@@ -618,6 +676,7 @@ static LRESULT CALLBACK MainWndProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM 
             return 0;
 
         case WM_USER + 1: {
+            g_streaming = false;  // safe: all WM_STREAM_DELTA messages already processed
             g_is_asking = false;
             bool success = (wParam != 0);
             std::string* msg_ptr = (std::string*)lParam;
@@ -625,19 +684,7 @@ static LRESULT CALLBACK MainWndProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM 
             std::string content = *msg_ptr;
             delete msg_ptr;
 
-            if (success) {
-                g_streaming_text.clear();
-
-                ChatMessage assistant_msg;
-                assistant_msg.role = "assistant";
-                assistant_msg.content = content;
-                g_conversation_history.push_back(assistant_msg);
-
-                while ((int)g_conversation_history.size() > MAX_HISTORY_ROUNDS * 2) {
-                    g_conversation_history.erase(g_conversation_history.begin());
-                    g_conversation_history.erase(g_conversation_history.begin());
-                }
-            } else {
+            if (!success) {
                 int wlen = MultiByteToWideChar(CP_UTF8, 0, content.c_str(), -1, NULL, 0);
                 std::wstring wcontent(wlen - 1, 0);
                 MultiByteToWideChar(CP_UTF8, 0, content.c_str(), -1, &wcontent[0], wlen);
@@ -649,10 +696,56 @@ static LRESULT CALLBACK MainWndProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM 
 
         case WM_USER + 2: {
             if (g_hwndOutput) {
-                int ocr_len = (int)g_current_ocr_text.size();
                 SetWindowTextW(g_hwndOutput,
-                    L"Hi! I've captured this area. Ask me anything about it!");
+                    L"截图已完成，问我什么都可以。");
             }
+            break;
+        }
+
+        // WM_STREAM_DELTA runs on the UI thread — the only thread that can
+        // safely touch the RichEdit control. Each message pops ONE delta from
+        // the shared queue and appends it. Between messages, WM_PAINT can run
+        // naturally, giving genuine token-by-token streaming.
+        case WM_STREAM_DELTA: {
+            if (!g_hwndOutput || !g_streaming) break;
+
+            std::string delta;
+            {
+                std::lock_guard<std::mutex> lock(g_delta_mutex);
+                if (!g_delta_queue.empty()) {
+                    delta = g_delta_queue.front();
+                    g_delta_queue.pop();
+                }
+            }
+
+            if (delta.empty()) break;
+
+            int needed = MultiByteToWideChar(CP_UTF8, 0, delta.c_str(), -1, NULL, 0);
+            std::wstring wdelta(needed - 1, 0);
+            MultiByteToWideChar(CP_UTF8, 0, delta.c_str(), -1, &wdelta[0], needed);
+
+            wdelta = clean_output(wdelta);
+            g_streaming_text += wdelta;
+
+            int totalLen = GetWindowTextLengthW(g_hwndOutput);
+            SendMessageW(g_hwndOutput, EM_SETSEL, totalLen, totalLen);
+
+            CHARFORMAT2W cf = {};
+            cf.cbSize = sizeof(cf);
+            cf.dwMask = CFM_COLOR | CFM_FACE | CFM_SIZE | CFM_BOLD;
+            cf.crTextColor = RGB(55, 55, 55);
+            cf.dwEffects = 0;
+            lstrcpyW(cf.szFaceName, pick_ui_font());
+            cf.yHeight = 190;
+            SendMessageW(g_hwndOutput, EM_SETCHARFORMAT, SCF_SELECTION, (LPARAM)&cf);
+
+            SendMessageW(g_hwndOutput, EM_REPLACESEL, FALSE, (LPARAM)wdelta.c_str());
+            SendMessageW(g_hwndOutput, EM_SCROLLCARET, 0, 0);
+
+            // Force immediate repaint so the user sees each token appear.
+            // Safe here because we are on the UI thread.
+            InvalidateRect(g_hwndOutput, NULL, FALSE);
+            UpdateWindow(g_hwndOutput);
             break;
         }
 
@@ -667,19 +760,28 @@ static LRESULT CALLBACK MainWndProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM 
     return DefWindowProcA(hWnd, uMsg, wParam, lParam);
 }
 
-static void enable_auto_start()
+// Writes/removes the HKCU Run registry value that makes this exe launch
+// at sign-in. Driven by `g_auto_start`, which is set by the setup dialog
+// (or via config). Never call unconditionally — registering autostart
+// without user consent is the textbook PUP behavior.
+static void apply_auto_start_preference()
 {
     HKEY hKey;
-    char exePath[MAX_PATH] = {};
-    GetModuleFileNameA(NULL, exePath, MAX_PATH);
-    std::string cmd = "\"" + std::string(exePath) + "\"";
     if (RegOpenKeyExA(HKEY_CURRENT_USER,
         "Software\\Microsoft\\Windows\\CurrentVersion\\Run",
-        0, KEY_SET_VALUE, &hKey) == ERROR_SUCCESS) {
+        0, KEY_SET_VALUE, &hKey) != ERROR_SUCCESS) return;
+
+    if (g_auto_start) {
+        char exePath[MAX_PATH] = {};
+        GetModuleFileNameA(NULL, exePath, MAX_PATH);
+        std::string cmd = "\"" + std::string(exePath) + "\"";
         RegSetValueExA(hKey, "ScreenAIAssistant", 0, REG_SZ,
-            (const BYTE*)cmd.c_str(), (DWORD)(cmd.size() + 1));
-        RegCloseKey(hKey);
+            reinterpret_cast<const BYTE*>(cmd.c_str()),
+            static_cast<DWORD>(cmd.size() + 1));
+    } else {
+        RegDeleteValueA(hKey, "ScreenAIAssistant");
     }
+    RegCloseKey(hKey);
 }
 
 int WINAPI real_win_main(HINSTANCE hInst, HINSTANCE, LPSTR, int nCmdShow)
@@ -691,93 +793,16 @@ int WINAPI real_win_main(HINSTANCE hInst, HINSTANCE, LPSTR, int nCmdShow)
         char arg[512] = {};
         WideCharToMultiByte(CP_UTF8, 0, argvW[i], -1, arg, sizeof(arg), NULL, NULL);
         std::string s(arg);
-        if ((s == "--api-key" || s == "-k") && i + 1 < __argc) {
-            WideCharToMultiByte(CP_UTF8, 0, argvW[i+1], -1, arg, sizeof(arg), NULL, NULL);
-            g_api_key = arg; i++;
-        } else if ((s == "--api-base-url" || s == "-u") && i + 1 < __argc) {
-            WideCharToMultiByte(CP_UTF8, 0, argvW[i+1], -1, arg, sizeof(arg), NULL, NULL);
-            g_api_base_url = arg; i++;
-        } else if ((s == "--model" || s == "-m") && i + 1 < __argc) {
-            WideCharToMultiByte(CP_UTF8, 0, argvW[i+1], -1, arg, sizeof(arg), NULL, NULL);
-            g_model = arg; i++;
-        } else if (s == "--help" || s == "-h") {
-            MessageBoxA(NULL,
-                "Screen-Aware AI Learning Assistant v5.2\n\n"
-                "Hotkey: Ctrl+Shift+Z\nRight-click robot for menu.",
-                "Screen AI Assistant", MB_OK | MB_ICONINFORMATION);
+        if (s == "--help" || s == "-h") {
+            MessageBoxW(NULL,
+                L"屏幕感知 AI 学习助手 v3.0\n\n"
+                L"快捷键: Ctrl+Shift+Z\n右键点击桌面机器人打开菜单。",
+                L"屏幕感知 AI 助手", MB_OK | MB_ICONINFORMATION);
             LocalFree(argvW);
             return 0;
         }
     }
     LocalFree(argvW);
-
-    if (g_api_key.empty()) {
-        static bool setupDone = false;
-
-        WNDCLASSEXA wcSetup = {};
-        wcSetup.cbSize = sizeof(wcSetup);
-        wcSetup.lpfnWndProc = [](HWND h, UINT m, WPARAM w, LPARAM l) -> LRESULT {
-            if (m == WM_COMMAND && LOWORD(w) == IDOK) {
-                char buf[512] = {};
-                GetDlgItemTextA(h, 100, buf, sizeof(buf)); g_api_key = buf;
-                GetDlgItemTextA(h, 101, buf, sizeof(buf));
-                if (strlen(buf) > 0) g_api_base_url = buf;
-                GetDlgItemTextA(h, 102, buf, sizeof(buf));
-                if (strlen(buf) > 0) g_model = buf;
-                save_config(); setupDone = true; DestroyWindow(h); return 0;
-            }
-            if (m == WM_CLOSE) { setupDone = true; DestroyWindow(h); return 0; }
-            return DefWindowProcA(h, m, w, l);
-        };
-        wcSetup.hInstance = hInst;
-        wcSetup.lpszClassName = "SAISetup";
-        wcSetup.hbrBackground = (HBRUSH)(COLOR_3DFACE + 1);
-        RegisterClassExA(&wcSetup);
-
-        HWND setupDlg = CreateWindowExA(WS_EX_DLGMODALFRAME | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
-            "SAISetup", "Screen AI Assistant - Setup",
-            WS_POPUP | WS_CAPTION | WS_SYSMENU,
-            CW_USEDEFAULT, CW_USEDEFAULT, 440, 300, NULL, NULL, hInst, NULL);
-
-        CreateWindowExA(0, "STATIC", "Enter your API key to start:",
-            WS_CHILD | WS_VISIBLE | SS_CENTER, 20, 15, 400, 24, setupDlg, NULL, hInst, NULL);
-        CreateWindowExA(0, "STATIC", "API Key:",
-            WS_CHILD | WS_VISIBLE | SS_RIGHT, 30, 55, 90, 22, setupDlg, NULL, hInst, NULL);
-        CreateWindowExA(WS_EX_CLIENTEDGE, "EDIT", "",
-            WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 125, 52, 280, 26, setupDlg, (HMENU)100, hInst, NULL);
-        CreateWindowExA(0, "STATIC", "Base URL:",
-            WS_CHILD | WS_VISIBLE | SS_RIGHT, 30, 95, 90, 22, setupDlg, NULL, hInst, NULL);
-        CreateWindowExA(WS_EX_CLIENTEDGE, "EDIT", "https://api.openai.com/v1",
-            WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 145, 92, 260, 26, setupDlg, (HMENU)101, hInst, NULL);
-        CreateWindowExA(0, "STATIC", "Model:",
-            WS_CHILD | WS_VISIBLE | SS_RIGHT, 30, 135, 90, 22, setupDlg, NULL, hInst, NULL);
-        CreateWindowExA(WS_EX_CLIENTEDGE, "EDIT", "deepseek-chat",
-            WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 125, 132, 260, 26, setupDlg, (HMENU)102, hInst, NULL);
-        CreateWindowExA(0, "BUTTON", "Start",
-            WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON, 170, 195, 100, 34, setupDlg, (HMENU)IDOK, hInst, NULL);
-
-        HFONT uiFont = CreateFontW(-14, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-            DEFAULT_CHARSET, OUT_OUTLINE_PRECIS, CLIP_DEFAULT_PRECIS,
-            ANTIALIASED_QUALITY, DEFAULT_PITCH, L"Segoe UI");
-        EnumChildWindows(setupDlg, [](HWND h, LPARAM lp) -> BOOL {
-            SendMessageW(h, WM_SETFONT, (WPARAM)lp, TRUE); return TRUE;
-        }, (LPARAM)uiFont);
-
-        ShowWindow(setupDlg, SW_SHOW);
-        SetForegroundWindow(setupDlg);
-        SetFocus(GetDlgItem(setupDlg, 100));
-
-        MSG dmsg;
-        while (!setupDone && GetMessage(&dmsg, NULL, 0, 0))
-            if (!IsDialogMessage(setupDlg, &dmsg)) { TranslateMessage(&dmsg); DispatchMessage(&dmsg); }
-        DeleteObject(uiFont);
-    }
-
-    if (g_api_key.empty()) return 1;
-
-#ifdef DEFAULT_TESSERACT_DIR
-    set_tesseract_path(DEFAULT_TESSERACT_DIR);
-#endif
 
     InitCommonControls();
     LoadLibraryA("riched20.dll");
@@ -791,7 +816,7 @@ int WINAPI real_win_main(HINSTANCE hInst, HINSTANCE, LPSTR, int nCmdShow)
 
     HWND mainWnd = CreateWindowExA(0, "SAIMain", "", 0, 0, 0, 0, 0, NULL, NULL, hInst, NULL);
 
-    enable_auto_start();
+    apply_auto_start_preference();
     RegisterHotKey(mainWnd, HOTKEY_ID, MOD_CONTROL | MOD_SHIFT, 0x5A);
 
     WNDCLASSEXA wcIcon = {};
@@ -835,7 +860,9 @@ int WINAPI real_win_main(HINSTANCE hInst, HINSTANCE, LPSTR, int nCmdShow)
                 }
                 BitBlt(hdc, 0, 0, rc.right, rc.bottom, memDc, 0, 0, SRCCOPY);
                 SelectObject(memDc, oldBmp); DeleteObject(bmp); DeleteDC(memDc);
-                draw_robot(hdc, cx, cy+2, min(rc.right, rc.bottom)-8);
+                int side = min(rc.right, rc.bottom);
+                draw_emoji_centered(hdc, 0, 0, rc.right, rc.bottom,
+                                    app::kRobotEmoji, side * 0.65f);
                 EndPaint(hWnd, &ps);
                 return 0;
             }
@@ -858,9 +885,9 @@ int WINAPI real_win_main(HINSTANCE hInst, HINSTANCE, LPSTR, int nCmdShow)
                 return 0;
             case WM_RBUTTONUP: {
                 HMENU menu = CreatePopupMenu();
-                AppendMenuA(menu, MF_STRING, 3001, "Capture (Ctrl+Shift+Z)");
-                AppendMenuA(menu, MF_SEPARATOR, 0, NULL);
-                AppendMenuA(menu, MF_STRING, 3002, "Exit");
+                AppendMenuW(menu, MF_STRING, 3001, L"截图 (Ctrl+Shift+Z)");
+                AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
+                AppendMenuW(menu, MF_STRING, 3002, L"退出");
                 POINT cpt; GetCursorPos(&cpt);
                 int cmd = TrackPopupMenu(menu, TPM_RETURNCMD|TPM_RIGHTBUTTON, cpt.x, cpt.y, 0, hWnd, NULL);
                 DestroyMenu(menu);

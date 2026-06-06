@@ -38,18 +38,43 @@ compile_commands.json
 *.vcxproj.user
 *.sln.docstates
 
-# Test files
+# Media / binary blobs (accidental screenshots, etc.)
 *.bmp
 *.png
 *.txt
+
+# But DO track intentional text files
+!backend/requirements.txt
 
 # Temp files
 temp_*
 *.tmp
 *.temp
 
+# Secrets — never commit. Use .env.example as the template.
+.env
+.env.local
+*.pem
+*.key
+
 # Config (contains API key)
 %APPDATA%/screen-ai-assistant/config.txt
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+.pytest_cache/
+
+# Personal — not part of the open-source project
+.claude/
+docs/
+experiments/
+图片/
+NOTES.md
+ROADMAP.md
+vibecoding项目笔记.md
 
 # OS files
 .DS_Store

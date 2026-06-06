@@ -1,0 +1,10 @@
+# CodeMate backend dependencies.
+# Pinned to recent stable releases (2026-05). Bump with care, re-run tests.
+
+fastapi>=0.115.0          # Web framework. ASGI-native, async-first.
+uvicorn[standard]>=0.32.0 # ASGI server. [standard] pulls httptools / uvloop for speed.
+pydantic-settings>=2.6.0  # Typed settings loaded from .env / env vars.
+openai>=1.50.0            # OpenAI SDK; Qwen-VL is OpenAI-compatible.
+python-dotenv>=1.0.1      # .env loader (also a pydantic-settings dep).
+httpx>=0.28.0             # HTTP client; explicitly listed so we can catch httpx.* exceptions.
+sse-starlette>=2.1.0      # EventSourceResponse: SSE framing, heartbeat, disconnect handling.

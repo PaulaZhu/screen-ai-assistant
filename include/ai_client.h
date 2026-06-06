@@ -17,17 +17,7 @@ struct ChatMessage {
 
 using StreamCallback = std::function<void(const std::string& /*delta*/)>;
 
-AIResponse ask_openai(const std::string& api_key,
-                      const std::string& api_base_url,
-                      const std::string& model,
-                      const std::string& screen_text,
-                      const std::string& user_question,
-                      const std::vector<ChatMessage>& conversation_history = {});
-
-AIResponse ask_openai_stream(const std::string& api_key,
-                             const std::string& api_base_url,
-                             const std::string& model,
-                             const std::string& screen_text,
+// 新接口：直接传图像数据
+AIResponse ask_vision_stream(const std::vector<unsigned char>& image_data,
                              const std::string& user_question,
-                             StreamCallback on_delta,
-                             const std::vector<ChatMessage>& conversation_history = {});
+                             StreamCallback on_delta);
